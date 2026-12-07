@@ -5269,3 +5269,41 @@ Added `my-collections MCP (prod)` monitor for `https://mcp.houseoffunk.net/healt
 | Prod server drifted to develop branch | `git pull origin develop` during manual crash recovery | Always go through develop → main PR; let CI handle prod deploys |
 
 COL-139 transitioned to Done.
+
+---
+
+## Session — 2026-12-07 — Security: MCP bearer token removed from repo + rotated; MCP crash loop recovery
+
+### 1. Leaked MCP bearer token (public repo)
+
+`.mcp.json` (tracked in git, repo is **public**) contained the production MCP bearer token in the `my-collections` server URL (`?token=…`), added in `a25f53f` (COL-138). Anyone reading the repo could call the prod MCP server.
+
+**Fix:**
+- Generated a new 64-char token (`openssl rand -hex 32`); local copy at `~/.config/my-collections/mcp-bearer-token` (mode 600, never committed)
+- Installed it as `MCP_BEARER_TOKEN` in `~/Sites/my-collections/packages/mcp/.env` on the Mini (backup `.env.bak-20261207-141402`, mode 600)
+- Removed the `my-collections` entry from `.mcp.json`; re-registered it in Claude Code **local scope** (stored in `~/.claude.json`, outside the repo), sending the token as an `Authorization: Bearer` header instead of a URL query param:
+  `claude mcp add --scope local --transport http my-collections https://mcp.houseoffunk.net/mcp --header "Authorization: Bearer $(cat ~/.config/my-collections/mcp-bearer-token)"`
+- Verified: old token → 401 (both `?token=` and header); new token → 200; no token → 401
+- Old token remains in git history but is now dead, so no history rewrite was done
+- Staging bearer token was not in the repo and was not rotated
+
+**Follow-up:** the claude.ai integration (Settings → Integrations) must be updated with the new token by hand.
+
+### 2. Atlassian MCP endpoint → v2
+
+`.mcp.json` `atlassian` URL changed from `https://mcp.atlassian.com/v1/mcp` (removed 2027-03-01) to `https://mcp.atlassian.com/v2/mcp`. Re-authorize via `/mcp` in a terminal Claude Code session.
+
+### 3. MCP pm2 crash loop (prod + staging)
+
+Both `mcp-server` and `mcp-server-stage` were in `waiting restart` with ~357,000 restarts each, every start failing with `401 Refresh token not found` (the stored `MCP_REFRESH_TOKEN` no longer existed in the API DB). Every restart also hit the rate-limited `/auth/token` endpoint.
+
+**Recovery (prod):** `pm2 stop mcp-server mcp-server-stage` → interactive `npm run bootstrap` over `ssh -t` → `pm2 start mcp-server` → stable, `Listening on port 3003`.
+**Staging:** still stopped; needs its own bootstrap before `pm2 start mcp-server-stage`.
+
+### Lessons learned
+
+| Issue | Root cause | Fix |
+|---|---|---|
+| Prod secret in a public repo | Token embedded in a URL in committed `.mcp.json` | Secrets for MCP servers go in local scope (`claude mcp add --scope local`), never project scope |
+| Crash loop ran unnoticed (~357k restarts) | Fatal startup error + pm2 unlimited auto-restart | Consider `max_restarts` / `min_uptime` in `ecosystem.config.js` so pm2 gives up and the process shows `errored` |
+| `cloudflared access ssh` hung on "banner exchange" | Stale empty `~/.cloudflared/<host>-<aud>-token.lock` from an interrupted login blocked token save | Delete the stale `.lock`, run `cloudflared access login https://mini.houseoffunk.net` in a visible terminal |
