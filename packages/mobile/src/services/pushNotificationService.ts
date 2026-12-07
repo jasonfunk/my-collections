@@ -8,6 +8,23 @@ const PUSH_ENABLED_KEY = 'push_notifications_enabled';
 
 export type PermissionStatus = 'granted' | 'denied' | 'undetermined';
 
+/**
+ * Show notifications that arrive while the app is open.
+ * expo-notifications 55.x drops foreground notifications when no handler is set.
+ * Call once at app startup, outside any component.
+ */
+export function configureForegroundNotifications(): void {
+  Notifications.setNotificationHandler({
+    handleNotification: async () => ({
+      shouldShowBanner: true,
+      shouldShowList: true,
+      // On Android, shouldPlaySound: false also suppresses the heads-up banner
+      shouldPlaySound: true,
+      shouldSetBadge: false,
+    }),
+  });
+}
+
 export async function getPushPermissionStatus(): Promise<PermissionStatus> {
   const { status } = await Notifications.getPermissionsAsync();
   return status as PermissionStatus;
