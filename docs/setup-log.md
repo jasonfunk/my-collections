@@ -5307,3 +5307,19 @@ Both `mcp-server` and `mcp-server-stage` were in `waiting restart` with ~357,000
 | Prod secret in a public repo | Token embedded in a URL in committed `.mcp.json` | Secrets for MCP servers go in local scope (`claude mcp add --scope local`), never project scope |
 | Crash loop ran unnoticed (~357k restarts) | Fatal startup error + pm2 unlimited auto-restart | Consider `max_restarts` / `min_uptime` in `ecosystem.config.js` so pm2 gives up and the process shows `errored` |
 | `cloudflared access ssh` hung on "banner exchange" | Stale empty `~/.cloudflared/<host>-<aud>-token.lock` from an interrupted login blocked token save | Delete the stale `.lock`, run `cloudflared access login https://mini.houseoffunk.net` in a visible terminal |
+
+### 4. Release PR #99 blocked: Security Audit workflow auto-disabled
+
+`main` branch protection requires the `npm audit` check, but GitHub had set the **Security Audit** workflow to `disabled_inactivity` (scheduled workflows are auto-disabled after 60 days without repo activity; its last run was 2026-09-28). A disabled workflow also stops running on `pull_request`, so the required check never appeared and #99 sat in `BLOCKED` with every visible check green.
+
+**Fix:** `gh workflow enable 254089396`, then closed and reopened #99 to fire a new `pull_request` event. The audit then ran and failed on 3 new critical advisories, all transitive, all patch-fixable:
+
+| Package | Pulled in by | Advisory | Override |
+|---|---|---|---|
+| proxy-addr 2.0.7 | express (MCP, API) | IP spoofing via IPv4-mapped IPv6 trust subnet; relevant because `trust proxy` drives rate limiting | `^2.0.8` |
+| cross-spawn 7.0.6 | MCP SDK, typeorm, argon2 | Command/argument injection (Windows only) | `^7.1.1` |
+| shell-quote 1.9.0 | react-native devtools | `quote()` command injection | `^1.11.0` (was `>=1.8.4`) |
+
+Added to root `package.json` `overrides`. `npm audit --omit=dev --audit-level=critical` passes; lint, API tests (47/47) and the api/mcp/web builds pass.
+
+**Lesson:** If a PR is `BLOCKED` but all visible checks pass, compare branch protection's required checks (`gh api repos/<owner>/<repo>/branches/main/protection`) with the checks that actually ran, and check `gh workflow list --all` for `disabled_inactivity`.
