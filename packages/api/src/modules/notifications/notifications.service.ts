@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { DeviceToken } from '../users/entities/device-token.entity';
-import { ExpoPushService } from './expo-push.service';
+import { ANDROID_CHANNEL_ID, ExpoPushService } from './expo-push.service';
 import { SendPushNotificationDto } from './dto/send-push-notification.dto';
 
 export interface PushSendResult {
@@ -33,7 +33,13 @@ export class NotificationsService {
       return { sent: 0, failed: 0 };
     }
 
-    const messages = tokens.map((t) => ({ to: t.token, title, body, data }));
+    const messages = tokens.map((t) => ({
+      to: t.token,
+      title,
+      body,
+      data,
+      channelId: ANDROID_CHANNEL_ID,
+    }));
     const tickets = await this.expoPushService.send(messages);
 
     let sent = 0;

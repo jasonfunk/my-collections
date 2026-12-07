@@ -5,7 +5,15 @@ export interface ExpoPushMessage {
   title: string;
   body: string;
   data?: Record<string, unknown>;
+  /** Android notification channel; must match a channel the app created */
+  channelId?: string;
 }
+
+/**
+ * The mobile app creates this channel with MAX importance (pushNotificationService.ts).
+ * Without it, Android uses a fallback channel at default importance: no heads-up banner.
+ */
+export const ANDROID_CHANNEL_ID = 'default';
 
 export interface ExpoPushTicket {
   status: 'ok' | 'error';

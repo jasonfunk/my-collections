@@ -5323,3 +5323,30 @@ Both `mcp-server` and `mcp-server-stage` were in `waiting restart` with ~357,000
 Added to root `package.json` `overrides`. `npm audit --omit=dev --audit-level=critical` passes; lint, API tests (47/47) and the api/mcp/web builds pass.
 
 **Lesson:** If a PR is `BLOCKED` but all visible checks pass, compare branch protection's required checks (`gh api repos/<owner>/<repo>/branches/main/protection`) with the checks that actually ran, and check `gh workflow list --all` for `disabled_inactivity`.
+
+### 5. Release 1.3.0 live + first on-device push test (COL-154)
+
+`#99` merged → `Deploy API` / `Deploy Web` succeeded; prod `/health` reports `1.3.0`, web bundle `1.2.5`; `CreateDeviceTokens` migration applied by the deploy workflow.
+
+**On-device test (Android, My Collections Beta 1.1.1 build from `8f2436f`):**
+- The July beta APK talks to **prod** (`api.houseoffunk.net`), not staging. The API URL is baked in at build time, and today's EAS `preview` env (stage-api) doesn't describe that build.
+- Toggling notifications **did register** the device token in prod. The test then failed at Expo: `Unable to retrieve the FCM server key for the recipient's app`. **Root cause: no FCM V1 service-account key uploaded to EAS** for `com.mycollections.app(.beta)`. `google-services.json` (Firebase project `my-collections-6c006`) already covers both packages.
+- The app showed the misleading "No registered devices found" because it treated `sent === 0` as "no devices". Fixed: it now shows "Sending failed" when `failed > 0` (mobile 1.2.1).
+- The Settings tab icon renders as a missing-glyph box in that APK. `cog-outline` (and `settings-outline`) exist in the installed `@expo/vector-icons@15.1.1` glyph map **and** in the bundled `Ionicons.ttf`, so current code should render fine. Re-check on the next EAS build before chasing it further.
+
+**To do (manual):** upload the FCM V1 key in EAS (`eas credentials` → Android → each package → Push Notifications: FCM V1), then re-run the in-app test. No rebuild needed.
+
+### 6. Push delivery verified on device; banner fixes (COL-154 Done)
+
+**FCM V1 key:** generating a Firebase service-account key failed with "Key creation is not allowed on this service account". The houseoffunk.net Google Cloud org enforces the legacy `iam.disableServiceAccountKeyCreation` constraint. Fix: create the Cloud org, grant `roles/orgpolicy.policyAdmin` at org level, override the constraint to *Not enforced* on project `my-collections-6c006` only, generate the key, upload it via `eas credentials` (beta + production → FCM V1), delete the local JSON, and set the project back to *Inherit parent's policy*. Details are in `devops/CLAUDE.md` → third-party services.
+
+**Verification:** sent a push straight to Expo from the Mini for the registered token. Ticket `ok`, receipt `ok` (`POST https://exp.host/--/api/v2/push/getReceipts`), and the notification arrived on the phone. COL-154 → Done.
+
+**Why the in-app test showed no banner**, even though the push was delivered:
+
+| Cause | Fix |
+|---|---|
+| No `Notifications.setNotificationHandler`. expo-notifications **55.0.23** drops foreground notifications when no handler is set. (The "latest" online docs say the opposite; the installed `NotificationsHandler.d.ts` is authoritative.) | `configureForegroundNotifications()` in `pushNotificationService.ts`, called at module scope in `app/_layout.tsx` (mobile 1.2.2). Needs a new EAS build. |
+| The API sent no `channelId`, so Android used the fallback channel (default importance, no heads-up). The app's own `default` channel is MAX. | `ExpoPushMessage.channelId` = `ANDROID_CHANNEL_ID` (`'default'`) in `NotificationsService.sendToUser` (API 1.3.1) |
+
+**Lesson:** the API never checks Expo push receipts, so "sent" only means Expo accepted the ticket. To debug delivery, fetch the receipt by ticket ID about 10 seconds after sending.
