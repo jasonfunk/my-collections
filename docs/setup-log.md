@@ -5224,3 +5224,102 @@ https://mcp.houseoffunk.net/mcp?token=<bearer-token>
 ```
 
 COL-138 transitioned to Done.
+
+---
+
+## Session — 2026-06-27 (continued) — COL-139 MCP Server Registration + Token Reuse Fix
+
+### 1. Registered MCP server in Claude Desktop
+
+Attempted to add `my-collections` entry to `~/Library/Application Support/Claude/claude_desktop_config.json` using `"type": "http"` — Claude Desktop rejected it (only stdio servers via JSON config). Remote HTTP servers must be added through Settings → Integrations UI in all Claude interfaces.
+
+Removed the invalid entry. User added via Claude Desktop Settings → Integrations → MCP Servers. Anthropic syncs integrations at the account level — it appeared automatically in claude.ai and the mobile app.
+
+### 2. Diagnosed and fixed MCP token reuse crash loop
+
+After registering the MCP server, the server hit repeated 401 "Refresh token already used — possible token theft" errors. Root cause identified:
+
+**Root cause:** pm2 cluster mode (the default when `instances: 1` is set without `exec_mode`) briefly runs two Node.js workers simultaneously during a restart. Both workers read the same refresh token from `.env` and concurrently call `POST /auth/token`. The second call arrives after the first has already rotated the token — the API's reuse-detection path revokes **all** refresh tokens for the user+client. Every subsequent startup then fails (401) until a manual bootstrap.
+
+**Fixes applied:**
+1. `ecosystem.config.js`: added `exec_mode: 'fork'` to both `mcp-server` and `mcp-server-stage` — single process, no concurrent worker window
+2. `packages/mcp/src/token-manager.ts`: added `refreshOnce()` deduplication — concurrent `getAccessToken()` calls share one in-flight Promise instead of firing separate `/auth/token` requests
+
+**Deploy sequence (prod):**
+- `pm2 stop mcp-server` → rebuild → bootstrap (interactive, `-t` SSH) → `pm2 delete mcp-server` → `pm2 start ecosystem.config.js --only mcp-server` (fork mode) → `pm2 save`
+
+**Deploy sequence (staging):**
+- Same pattern on `~/Sites/my-collections-stage`; both processes now running in fork mode at 0 restarts
+
+### 3. Fixed prod server branch tracking
+
+During crash recovery we had `git pull origin develop` directly onto the prod server (`~/Sites/my-collections`), leaving it on `develop` instead of `main`. Opened PR #95 (develop → main), merged, CI deploy ran and restored correct tracking.
+
+### 4. UptimeRobot monitor added
+
+Added `my-collections MCP (prod)` monitor for `https://mcp.houseoffunk.net/health` at 5-minute interval via UptimeRobot UI.
+
+### Lessons learned
+
+| Issue | Root cause | Fix |
+|---|---|---|
+| Claude Desktop rejects `"type": "http"` in JSON config | Desktop only supports stdio servers via config file | Add remote HTTP servers through Settings → Integrations UI |
+| Token reuse detection on every pm2 restart | Cluster mode forks two workers simultaneously, both use same refresh token | `exec_mode: 'fork'` in ecosystem.config.js |
+| Concurrent `getAccessToken()` calls race on refresh | No deduplication in token manager | `refreshOnce()` shared Promise |
+| Prod server drifted to develop branch | `git pull origin develop` during manual crash recovery | Always go through develop → main PR; let CI handle prod deploys |
+
+COL-139 transitioned to Done.
+
+---
+
+## Session — 2026-12-07 — Security: MCP bearer token removed from repo + rotated; MCP crash loop recovery
+
+### 1. Leaked MCP bearer token (public repo)
+
+`.mcp.json` (tracked in git, repo is **public**) contained the production MCP bearer token in the `my-collections` server URL (`?token=…`), added in `a25f53f` (COL-138). Anyone reading the repo could call the prod MCP server.
+
+**Fix:**
+- Generated a new 64-char token (`openssl rand -hex 32`); local copy at `~/.config/my-collections/mcp-bearer-token` (mode 600, never committed)
+- Installed it as `MCP_BEARER_TOKEN` in `~/Sites/my-collections/packages/mcp/.env` on the Mini (backup `.env.bak-20261207-141402`, mode 600)
+- Removed the `my-collections` entry from `.mcp.json`; re-registered it in Claude Code **local scope** (stored in `~/.claude.json`, outside the repo), sending the token as an `Authorization: Bearer` header instead of a URL query param:
+  `claude mcp add --scope local --transport http my-collections https://mcp.houseoffunk.net/mcp --header "Authorization: Bearer $(cat ~/.config/my-collections/mcp-bearer-token)"`
+- Verified: old token → 401 (both `?token=` and header); new token → 200; no token → 401
+- Old token remains in git history but is now dead, so no history rewrite was done
+- Staging bearer token was not in the repo and was not rotated
+
+**Follow-up:** the claude.ai integration (Settings → Integrations) must be updated with the new token by hand.
+
+### 2. Atlassian MCP endpoint → v2
+
+`.mcp.json` `atlassian` URL changed from `https://mcp.atlassian.com/v1/mcp` (removed 2027-03-01) to `https://mcp.atlassian.com/v2/mcp`. Re-authorize via `/mcp` in a terminal Claude Code session.
+
+### 3. MCP pm2 crash loop (prod + staging)
+
+Both `mcp-server` and `mcp-server-stage` were in `waiting restart` with ~357,000 restarts each, every start failing with `401 Refresh token not found` (the stored `MCP_REFRESH_TOKEN` no longer existed in the API DB). Every restart also hit the rate-limited `/auth/token` endpoint.
+
+**Recovery (prod):** `pm2 stop mcp-server mcp-server-stage` → interactive `npm run bootstrap` over `ssh -t` → `pm2 start mcp-server` → stable, `Listening on port 3003`.
+**Staging:** still stopped; needs its own bootstrap before `pm2 start mcp-server-stage`.
+
+### Lessons learned
+
+| Issue | Root cause | Fix |
+|---|---|---|
+| Prod secret in a public repo | Token embedded in a URL in committed `.mcp.json` | Secrets for MCP servers go in local scope (`claude mcp add --scope local`), never project scope |
+| Crash loop ran unnoticed (~357k restarts) | Fatal startup error + pm2 unlimited auto-restart | Consider `max_restarts` / `min_uptime` in `ecosystem.config.js` so pm2 gives up and the process shows `errored` |
+| `cloudflared access ssh` hung on "banner exchange" | Stale empty `~/.cloudflared/<host>-<aud>-token.lock` from an interrupted login blocked token save | Delete the stale `.lock`, run `cloudflared access login https://mini.houseoffunk.net` in a visible terminal |
+
+### 4. Release PR #99 blocked: Security Audit workflow auto-disabled
+
+`main` branch protection requires the `npm audit` check, but GitHub had set the **Security Audit** workflow to `disabled_inactivity` (scheduled workflows are auto-disabled after 60 days without repo activity; its last run was 2026-09-28). A disabled workflow also stops running on `pull_request`, so the required check never appeared and #99 sat in `BLOCKED` with every visible check green.
+
+**Fix:** `gh workflow enable 254089396`, then closed and reopened #99 to fire a new `pull_request` event. The audit then ran and failed on 3 new critical advisories, all transitive, all patch-fixable:
+
+| Package | Pulled in by | Advisory | Override |
+|---|---|---|---|
+| proxy-addr 2.0.7 | express (MCP, API) | IP spoofing via IPv4-mapped IPv6 trust subnet; relevant because `trust proxy` drives rate limiting | `^2.0.8` |
+| cross-spawn 7.0.6 | MCP SDK, typeorm, argon2 | Command/argument injection (Windows only) | `^7.1.1` |
+| shell-quote 1.9.0 | react-native devtools | `quote()` command injection | `^1.11.0` (was `>=1.8.4`) |
+
+Added to root `package.json` `overrides`. `npm audit --omit=dev --audit-level=critical` passes; lint, API tests (47/47) and the api/mcp/web builds pass.
+
+**Lesson:** If a PR is `BLOCKED` but all visible checks pass, compare branch protection's required checks (`gh api repos/<owner>/<repo>/branches/main/protection`) with the checks that actually ran, and check `gh workflow list --all` for `disabled_inactivity`.
