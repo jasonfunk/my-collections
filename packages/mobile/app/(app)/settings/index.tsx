@@ -83,7 +83,14 @@ export default function SettingsScreen() {
     try {
       const result = await apiClient.post<PushSendResult>('/users/me/push-token/test');
       if (result.sent > 0) {
-        Alert.alert('Sent!', `Test notification delivered to ${result.sent} device(s).`);
+        // "sent" means Expo accepted the ticket, not that the device has shown it yet
+        Alert.alert('Sent!', `Test notification sent to ${result.sent} device(s).`);
+      } else if (result.failed > 0) {
+        // Device is registered but the push service rejected it (e.g. missing FCM credentials)
+        Alert.alert(
+          'Sending failed',
+          `Your device is registered, but the push service rejected ${result.failed} notification(s). Check the API logs for the reason.`,
+        );
       } else {
         Alert.alert('Nothing sent', 'No registered devices found. Enable notifications first.');
       }
